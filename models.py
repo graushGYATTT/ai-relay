@@ -68,3 +68,67 @@ def mock_chat_factory(name: str):
 
 
 ADAPTERS = {"claude": claude_chat, "chatgpt": chatgpt_chat}
+
+
+# ---------- build/review loop (build.py) ----------
+# These return usage too, so build.py can keep a running cost total.
+
+BUILDER_MODEL = os.environ.get("RELAY_BUILDER_MODEL", CLAUDE_MODEL)
+REVIEWER_MODEL = os.environ.get("RELAY_REVIEWER_MODEL", "gpt-6.2-sol")
+
+REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "status": {"type": "string", "enum": ["DONE", "REVISE"]},
+        "summary": {"type": "string"},
+        "instructions": {"type": "string"},
+    },
+    "required": ["status", "summary", "instructions"],
+    "additionalProperties": False,
+}
+
+
+def claude_build(system: str, user: str) -> tuple[str, dict]:
+    """One builder turn. Streams because the reply can hold whole files."""
+    import anthropic
+
+    client = anthropic.Anthropic()  # ANTHROPIC_API_KEY or `ant auth login`
+    with client.beta.messages.stream(
+        model=BUILDER_MODEL,
+        max_tokens=64000,
+        system=system,
+        messages=[{"role": "user", "content": user}],
+        output_config={"effort": "high"},
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+    ) as stream:
+        resp = stream.get_final_message()
+    if resp.stop_reason == "refusal":
+        raise RuntimeError("Claude declined this request.")
+    text = "".join(b.text for b in resp.content if b.type == "text").strip()
+    usage = {
+        "model": BUILDER_MODEL,
+        "input": resp.usage.input_tokens,
+        "output": resp.usage.output_tokens,
+        "cut_off": resp.stop_reason == "max_tokens",
+    }
+    return text, usage
+
+
+def chatgpt_review(system: str, user: str) -> tuple[str, dict]:
+    """One reviewer turn. Returns raw JSON text (status/summary/instructions)."""
+    from openai import OpenAI
+
+    client = OpenAI()  # OPENAI_API_KEY
+    resp = client.responses.create(
+        model=REVIEWER_MODEL,
+        instructions=system,
+        input=user,
+        text={"format": {"type": "json_schema", "name": "review", "schema": REVIEW_SCHEMA, "strict": True}},
+    )
+    usage = {
+        "model": REVIEWER_MODEL,
+        "input": resp.usage.input_tokens if resp.usage else 0,
+        "output": resp.usage.output_tokens if resp.usage else 0,
+    }
+    return resp.output_text.strip(), usage
