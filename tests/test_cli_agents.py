@@ -96,3 +96,9 @@ def test_reset_time_parsing():
     t = cli_agents._resume_time("You've hit your usage limit. Try again at 3:05 PM.")
     assert (t.hour, t.minute) == (15, 5)
     assert cli_agents._resume_time("no time here") is None
+
+
+def test_warns_when_started_inside_claude_code(fake_bin, monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDECODE", "1")
+    build.run("a page", fake_bin / "proj", 5, 5, "subscription", fake_bin / "logs")
+    assert "plain" in capsys.readouterr().out

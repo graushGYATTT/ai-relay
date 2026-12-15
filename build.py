@@ -290,6 +290,10 @@ def run(target: str, out: pathlib.Path, max_rounds: int, max_dollars: float, mod
         from cli_agents import claude_code_build, codex_review, find_program
         from models import REVIEW_SCHEMA
         find_program("claude"), find_program("codex")  # fail early with a clear message
+        if os.environ.get("CLAUDECODE"):
+            print("Warning: this looks like it was started from inside Claude Code. Claude may not be able\n"
+                  "to save files from here. If rounds show 'changed 0 file(s)', run it from a plain\n"
+                  "terminal window instead.\n", flush=True)
         build_fn = lambda prompt: claude_code_build(prompt, str(out.resolve()))  # noqa: E731
         review_fn = lambda system, user: codex_review(f"{system}\n\n{user}", str(out.resolve()), REVIEW_SCHEMA)  # noqa: E731
         b_price = r_price = (0.0, 0.0)

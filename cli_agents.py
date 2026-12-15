@@ -76,7 +76,8 @@ def claude_code_build(prompt: str, project_dir: str) -> tuple[str, dict]:
     ]
     if CLAUDE_CLI_MODEL:
         cmd += ["--model", CLAUDE_CLI_MODEL]
-    proc = subprocess.run(cmd, input=prompt, cwd=project_dir, capture_output=True,
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}  # run as its own session, not nested
+    proc = subprocess.run(cmd, input=prompt, cwd=project_dir, capture_output=True, env=env,
                           text=True, encoding="utf-8", errors="replace", timeout=CALL_TIMEOUT_S)
     out = proc.stdout.strip()
     try:
