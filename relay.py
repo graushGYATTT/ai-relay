@@ -61,6 +61,9 @@ def run(goal: str, boss: str, worker: str, rounds: int, mock: bool, log_dir: pat
 
 
 def main() -> int:
+    from build import HERE, load_dotenv
+
+    load_dotenv(HERE / ".env")
     p = argparse.ArgumentParser(description="Boss/worker loop between Claude and ChatGPT.")
     p.add_argument("goal", help="What you want the two AIs to get done.")
     p.add_argument("--boss", choices=ADAPTERS, default="claude", help="Which AI gives instructions (default: claude).")
