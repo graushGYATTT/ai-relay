@@ -19,18 +19,30 @@ You write down once what the finished project should be. Then the two AIs take t
 
 So ChatGPT is the boss and Claude does the work.
 
-### What you need
+There are two ways to run it:
 
-- **Python 3.10 or newer.** Check with `python --version`. Get it from [python.org](https://www.python.org/downloads/) if it's missing (on Windows, tick "Add Python to PATH" during install).
-- **Two API keys.** These are separate from your ChatGPT Plus or Claude.ai subscriptions: the API is pay-as-you-go, so add a few dollars of credit to each account.
-  - **Claude key:** sign in at [platform.claude.com](https://platform.claude.com), add credit under Billing, then create a key under Settings > API keys. It starts with `sk-ant-`.
-  - **ChatGPT key:** sign in at [platform.openai.com](https://platform.openai.com), add credit under Billing, then create a key at [API keys](https://platform.openai.com/api-keys). It starts with `sk-`.
+| Mode | Uses | Costs |
+|---|---|---|
+| **Subscription** (default) | The Claude Code and Codex programs on your computer, signed in with your Claude and ChatGPT plans | Nothing extra: it counts against your plans' usage limits |
+| **API** (`--mode api`) | Pay-as-you-go API keys | Billed per use, with a spending cap |
 
-### One-time setup
+### Subscription mode: one-time setup
 
-1. Download this repo (green **Code** button > **Download ZIP**, then unzip) and open a terminal in that folder.
-2. Install the two libraries: `pip install -r requirements.txt` (on a Mac, use `pip3` and `python3` in place of `pip` and `python` everywhere)
-3. Make a copy of `.env.example` named `.env`, open it in Notepad or TextEdit, and paste your two keys after the `=` signs. The `.env` file stays on your computer: git ignores it, so it is never uploaded.
+You need a paid Claude plan (Pro or higher) and a paid ChatGPT plan (Plus or higher).
+
+1. **Python 3.10 or newer.** Check with `python --version`. Get it from [python.org](https://www.python.org/downloads/) if it's missing (on Windows, tick "Add Python to PATH" during install).
+2. **Install Claude Code** (Claude's program for building software). Open a terminal and paste:
+   - Mac or Linux: `curl -fsSL https://claude.ai/install.sh | bash`
+   - Windows (PowerShell): `irm https://claude.ai/install.ps1 | iex`
+
+   Then type `claude`, press Enter and sign in with your Claude account in the browser window that opens. Type `/exit` to leave.
+3. **Install Codex** (ChatGPT's program for software). It needs [Node.js](https://nodejs.org) (the "LTS" download). Then paste:
+   `npm install -g @openai/codex`
+
+   Then type `codex login` and choose **Sign in with ChatGPT**.
+4. **Get this tool:** download this repo (green **Code** button > **Download ZIP**, then unzip) and open a terminal in that folder.
+
+That's it: no API keys needed in this mode.
 
 ### Run it
 
@@ -41,32 +53,54 @@ So ChatGPT is the boss and Claude does the work.
 python build.py --target my-target.md --out my-game
 ```
 
-Watch the terminal: each round shows what Claude changed and what ChatGPT said. When it ends, your project is in the `my-game` folder.
+(On a Mac, type `python3` in place of `python`.)
 
-Try it for free first, with fake AIs and no keys: `python build.py --target examples/target-example.md --out demo --mock`
+Watch the terminal: each round shows how many files Claude changed and what ChatGPT said. When it ends, your project is in the `my-game` folder.
+
+Try it first with fake AIs (instant, uses nothing): `python build.py --target examples/target-example.md --out demo --mock`
+
+### When a plan's usage limit is hit
+
+Both plans have usage limits that reset after a few hours. If Claude or ChatGPT hits one, the loop **pauses** and prints when it will try again, then carries on by itself. It keeps waiting for up to 6 hours in total (change with `--max-wait-hours 10`, or `--max-wait-hours 0` to stop right away).
+
+If it stops, nothing is lost: run the same command again later, and Claude continues from the files already in the folder.
+
+What Claude may do: in subscription mode Claude Code can create and edit files **only inside the `--out` folder**. Anything else (like running programs) is automatically refused, because nobody is there to approve it. ChatGPT only reads the files; it can't change anything.
 
 ### Safety limits
 
 | Limit | Default | Change it with |
 |---|---|---|
 | Rounds (one round = Claude builds + ChatGPT reviews) | 8 | `--max-rounds 12` |
-| Money spent (US$, estimated from token counts) | $5 | `--max-dollars 10` |
+| Waiting for usage limits to reset (subscription mode) | 6 hours | `--max-wait-hours 10` |
+| Money spent (API mode only, estimated from token counts) | $5 | `--max-dollars 10` |
 
-The loop stops before the next step once the money limit is reached, so one last step can take it slightly over. Press `Ctrl+C` to stop at any time; files and logs so far are kept. Running the same command again continues from the files already in the folder.
+Press `Ctrl+C` to stop at any time; files and logs so far are kept.
 
 ### Logs
 
 Each run gets a folder in `runs/` with:
 
-- `summary.md`: a table with each round's verdict, files changed and cost.
-- `round-01-1-claude.md`, `round-01-2-chatgpt.md`, ...: exactly what each AI said each round.
+- `summary.md`: a table with each round's verdict, files changed and (in API mode) cost.
+- `round-01-1-claude.md`, `round-01-2-chatgpt.md`, ...: what each AI said each round.
 - `snapshots/round-01/`, ...: a copy of the project after every round, so you can go back to an earlier version.
+
+### API mode (pay as you go)
+
+Use this if you'd rather not use your plans' limits. These keys are billed separately from any subscription, so add a few dollars of credit to each account first.
+
+1. **Claude key:** at [platform.claude.com](https://platform.claude.com), add credit under Billing, then create a key under Settings > API keys. It starts with `sk-ant-`.
+2. **ChatGPT key:** at [platform.openai.com](https://platform.openai.com), add credit under Billing, then create a key at [API keys](https://platform.openai.com/api-keys). It starts with `sk-`.
+3. Install the libraries: `pip install -r requirements.txt`
+4. Make a copy of `.env.example` named `.env`, open it in Notepad or TextEdit, and paste your two keys after the `=` signs. The `.env` file stays on your computer: git ignores it, so it is never uploaded.
+5. Run: `python build.py --mode api --target my-target.md --out my-game`
+
+It stops before the next step once the money limit (`--max-dollars`, default $5) is reached, so one last step can take it slightly over.
 
 ### Models
 
-Claude uses `claude-opus-5-5` and ChatGPT uses `gpt-6.2-sol` by default. Change them in `.env` with `RELAY_BUILDER_MODEL` and `RELAY_REVIEWER_MODEL`. Prices for the spending limit are in `PRICES` at the top of `build.py`. For a model not listed there, the tool assumes a high price to stay safe; set the real one with `RELAY_BUILDER_PRICE=4,20` (input, output in $ per million tokens).
-
-Claude runs with refusal fallback turned on (`fallbacks: "default"`): if Claude's safety checks decline a request, Anthropic retries it on a fallback Claude model automatically.
+- **Subscription mode** uses each program's default model. To pick one, set `RELAY_CLAUDE_CLI_MODEL` (for example `opus`) or `RELAY_CODEX_CLI_MODEL` in `.env`.
+- **API mode** uses `claude-opus-5-5` and `gpt-6.2-sol`. Change them with `RELAY_BUILDER_MODEL` and `RELAY_REVIEWER_MODEL`. Prices for the spending limit are in `PRICES` at the top of `build.py`. For a model not listed there, the tool assumes a high price to stay safe; set the real one with `RELAY_BUILDER_PRICE=4,20` (input, output in $ per million tokens). Claude runs with refusal fallback turned on (`fallbacks: "default"`): if Claude's safety checks decline a request, Anthropic retries it on a fallback Claude model automatically.
 
 ## Boss/worker chat (`relay.py`)
 

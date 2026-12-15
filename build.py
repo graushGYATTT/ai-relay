@@ -9,12 +9,18 @@ from you:
      target and either says DONE or writes revision instructions for Claude.
   3. Claude gets those instructions and revises. Back to step 2.
 
-It stops when ChatGPT says DONE, or when a safety limit is hit (number of
-rounds or money spent). Every round is logged in runs/.
+By default it drives the Claude Code and Codex programs signed in with your
+Claude and ChatGPT plans, so it costs nothing extra (see cli_agents.py).
+--mode api uses pay-as-you-go API keys instead.
+
+It stops when ChatGPT says DONE, or when a safety limit is hit (rounds, money
+in API mode, or waiting too long for a plan's usage limit to reset). Every
+round is logged in runs/.
 
 Usage:
     python build.py --target my-target.md --out my-game
     python build.py --target "A browser snake game in one HTML file" --out snake
+    python build.py --mode api --target my-target.md --out my-game        # pay-as-you-go API keys
     python build.py --target examples/target-example.md --out demo --mock   # free test, no keys
 """
 from __future__ import annotations
@@ -231,30 +237,75 @@ def mock_reviewer():
 
 # ---------- the loop ----------
 
-def run(target: str, out: pathlib.Path, max_rounds: int, max_dollars: float, mock: bool, logs: pathlib.Path) -> int:
-    if mock:
+CLI_BUILDER_PROMPT = """You are the BUILDER in an automated loop. You work alone: nobody will answer
+questions, so make sensible choices and keep going. Build the project in the current
+folder so it matches the TARGET below exactly. Create, edit and delete files here
+directly. A separate REVIEWER (ChatGPT) checks your work after every round and sends
+revision instructions. Follow them.
+
+Keep the project small enough to run without extra setup where the target allows it.
+When you finish, reply with a short NOTES section: what you changed this round and
+anything the reviewer should know. Be direct, no greetings or filler."""
+
+
+def file_hashes(root: pathlib.Path) -> dict[str, int]:
+    out = {}
+    if root.exists():
+        for p in root.rglob("*"):
+            if p.is_file() and not any(d in SKIP_DIRS for d in p.relative_to(root).parts):
+                out[p.relative_to(root).as_posix()] = hash(p.read_bytes())
+    return out
+
+
+def call_with_limit_waits(fn, deadline: dt.datetime):
+    """Run fn(); if a subscription limit is hit, wait for the reset and try again."""
+    from cli_agents import UsageLimitError, wait_for_reset
+
+    while True:
+        try:
+            return fn()
+        except UsageLimitError as e:
+            if not wait_for_reset(e, deadline):
+                raise
+
+
+def run(target: str, out: pathlib.Path, max_rounds: int, max_dollars: float, mode: str,
+        logs: pathlib.Path, max_wait_hours: float = 6.0) -> int:
+    out.mkdir(parents=True, exist_ok=True)
+    if out.resolve() in (logs.resolve(), *logs.resolve().parents) or out.resolve() == HERE:
+        raise RuntimeError("--out must be its own folder, not this tool's folder or the logs folder.")
+
+    paid = mode != "subscription"  # mock pretends to be the paid API
+    if mode == "mock":
         build_fn, review_fn = mock_builder(), mock_reviewer()
         b_price = r_price = (1.0, 1.0)
         b_name = r_name = "mock"
-    else:
+    elif mode == "api":
         from models import BUILDER_MODEL, REVIEWER_MODEL, chatgpt_review, claude_build
         build_fn, review_fn = claude_build, chatgpt_review
         b_price = price_for(BUILDER_MODEL, "RELAY_BUILDER_PRICE")
         r_price = price_for(REVIEWER_MODEL, "RELAY_REVIEWER_PRICE")
-        b_name, r_name = BUILDER_MODEL, REVIEWER_MODEL
+        b_name, r_name = f"API, {BUILDER_MODEL}", f"API, {REVIEWER_MODEL}"
+    else:  # subscription
+        from cli_agents import claude_code_build, codex_review, find_program
+        from models import REVIEW_SCHEMA
+        find_program("claude"), find_program("codex")  # fail early with a clear message
+        build_fn = lambda prompt: claude_code_build(prompt, str(out.resolve()))  # noqa: E731
+        review_fn = lambda system, user: codex_review(f"{system}\n\n{user}", str(out.resolve()), REVIEW_SCHEMA)  # noqa: E731
+        b_price = r_price = (0.0, 0.0)
+        b_name, r_name = "Claude Code, your subscription", "Codex, your subscription"
 
-    out.mkdir(parents=True, exist_ok=True)
-    if out.resolve() in (logs.resolve(), *logs.resolve().parents) or out.resolve() == HERE:
-        raise RuntimeError("--out must be its own folder, not this tool's folder or the logs folder.")
     run_dir = logs / f"{out.name}-{dt.datetime.now():%Y%m%d-%H%M%S}"
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "target.md").write_text(target, encoding="utf-8")
+    wait_deadline = dt.datetime.now() + dt.timedelta(hours=max_wait_hours)
 
     spent = 0.0
+    limits = f"{max_rounds} rounds" + (f", ${max_dollars:.2f}" if paid else "")
     summary = [
         f"# Build run: {out.name}\n",
         f"- Builder: Claude ({b_name})\n- Reviewer: ChatGPT ({r_name})\n",
-        f"- Project folder: {out}\n- Limits: {max_rounds} rounds, ${max_dollars:.2f}\n\n",
+        f"- Project folder: {out}\n- Limits: {limits}\n\n",
         "| Round | Reviewer verdict | Files changed | Round cost | Total spent |\n|---|---|---|---|---|\n",
     ]
     feedback = None  # reviewer's last instructions
@@ -266,64 +317,84 @@ def run(target: str, out: pathlib.Path, max_rounds: int, max_dollars: float, moc
     print(f"Builder: Claude ({b_name})   Reviewer: ChatGPT ({r_name})")
     print(f"Project folder: {out}\nLogs: {run_dir}\n")
 
-    for rnd in range(1, max_rounds + 1):
-        tag = f"round-{rnd:02d}"
+    try:
+        for rnd in range(1, max_rounds + 1):
+            tag = f"round-{rnd:02d}"
 
-        # 1) Claude builds or revises.
-        if spent >= max_dollars:
-            outcome = f"Stopped: spending cap of ${max_dollars:.2f} reached (spent ${spent:.2f})."
-            break
-        files, skipped = read_project(out)
-        if feedback is None:
-            ask = "This is round 1. Build the project from scratch so it meets the TARGET."
-        else:
-            ask = ("The REVIEWER checked the current files and asks for these revisions. "
-                   "Make all of them, then add anything else the TARGET still needs.\n\n" + feedback)
-        user = f"TARGET (what the finished project must be):\n{target}\n\nCURRENT FILES:\n{files}\n\n{ask}"
-        if skipped:
-            user += "\n\n(Not shown, left untouched: " + ", ".join(skipped) + ")"
-        print(f"--- Round {rnd}: Claude is building... ---")
-        b_text, b_usage = build_fn(BUILDER_PROMPT, user)
-        written, deleted, rejected = apply_builder_output(out, b_text)
-        b_cost = cost_of(b_usage, b_price)
-        spent += b_cost
-        (run_dir / f"{tag}-1-claude.md").write_text(b_text, encoding="utf-8")
-        print(f"Claude wrote {len(written)} file(s), deleted {len(deleted)}. Cost ${b_cost:.3f}")
-        if rejected:
-            print(f"  Skipped: {', '.join(rejected)}")
-        if b_usage.get("cut_off"):
-            print("  Claude's reply was cut off (too long). The reviewer will see what was saved.")
-        shutil.copytree(out, run_dir / "snapshots" / tag, dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns(*SKIP_DIRS))
+            # 1) Claude builds or revises.
+            if paid and spent >= max_dollars:
+                outcome = f"Stopped: spending cap of ${max_dollars:.2f} reached (spent ${spent:.2f})."
+                break
+            before = file_hashes(out)
+            if feedback is not None:
+                ask = ("The REVIEWER checked the current files and asks for these revisions. "
+                       "Make all of them, then add anything else the TARGET still needs.\n\n" + feedback)
+            elif before:
+                ask = "Some files already exist from an earlier run. Continue from them so the project meets the TARGET."
+            else:
+                ask = "This is round 1. Build the project from scratch so it meets the TARGET."
+            print(f"--- Round {rnd}: Claude is building... ---", flush=True)
+            if mode == "subscription":
+                prompt = f"{CLI_BUILDER_PROMPT}\n\nTARGET (what the finished project must be):\n{target}\n\n{ask}"
+                b_text, b_usage = call_with_limit_waits(lambda: build_fn(prompt), wait_deadline)
+                rejected = []
+            else:
+                files, skipped = read_project(out)
+                user = f"TARGET (what the finished project must be):\n{target}\n\nCURRENT FILES:\n{files}\n\n{ask}"
+                if skipped:
+                    user += "\n\n(Not shown, left untouched: " + ", ".join(skipped) + ")"
+                b_text, b_usage = build_fn(BUILDER_PROMPT, user)
+                _, _, rejected = apply_builder_output(out, b_text)
+            after = file_hashes(out)
+            changed = sum(1 for k in set(before) | set(after) if before.get(k) != after.get(k))
+            b_cost = cost_of(b_usage, b_price)
+            spent += b_cost
+            (run_dir / f"{tag}-1-claude.md").write_text(b_text, encoding="utf-8")
+            print(f"Claude changed {changed} file(s)." + (f" Cost ${b_cost:.3f}" if paid else ""))
+            if rejected:
+                print(f"  Skipped: {', '.join(rejected)}")
+            if b_usage.get("cut_off"):
+                print("  Claude's reply was cut off (too long). The reviewer will see what was saved.")
+            shutil.copytree(out, run_dir / "snapshots" / tag, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns(*SKIP_DIRS))
 
-        # 2) ChatGPT reviews what Claude made.
-        if spent >= max_dollars:
-            summary.append(f"| {rnd} | (not reviewed) | {len(written) + len(deleted)} | ${b_cost:.3f} | ${spent:.2f} |\n")
-            outcome = f"Stopped: spending cap of ${max_dollars:.2f} reached before review (spent ${spent:.2f})."
-            break
-        files, _ = read_project(out)
-        review_user = f"TARGET (what the finished project must be):\n{target}\n\nCURRENT FILES (round {rnd}):\n{files}"
-        if feedback:
-            review_user += f"\n\nYour instructions last round were:\n{feedback}\n\nCheck that they were done."
-        review_user += f"\n\nBuilder's notes:\n{b_text.split('NOTES', 1)[-1][:3000] if 'NOTES' in b_text else '(none)'}"
-        print(f"--- Round {rnd}: ChatGPT is reviewing... ---")
-        r_raw, r_usage = review_fn(REVIEWER_PROMPT, review_user)
-        review = parse_review(r_raw)
-        r_cost = cost_of(r_usage, r_price)
-        spent += r_cost
-        (run_dir / f"{tag}-2-chatgpt.md").write_text(
-            f"**Verdict:** {review['status']}\n\n**Summary:** {review['summary']}\n\n"
-            f"**Instructions for Claude:**\n\n{review['instructions']}\n", encoding="utf-8")
-        print(f"ChatGPT says: {review['status']}. {review['summary']}  Cost ${r_cost:.3f}")
-        summary.append(f"| {rnd} | {review['status']} | {len(written) + len(deleted)} | "
-                       f"${b_cost + r_cost:.3f} | ${spent:.2f} |\n")
+            # 2) ChatGPT reviews what Claude made.
+            if paid and spent >= max_dollars:
+                summary.append(f"| {rnd} | (not reviewed) | {changed} | ${b_cost:.3f} | ${spent:.2f} |\n")
+                outcome = f"Stopped: spending cap of ${max_dollars:.2f} reached before review (spent ${spent:.2f})."
+                break
+            files, _ = read_project(out)
+            review_user = f"TARGET (what the finished project must be):\n{target}\n\nCURRENT FILES (round {rnd}):\n{files}"
+            if feedback:
+                review_user += f"\n\nYour instructions last round were:\n{feedback}\n\nCheck that they were done."
+            notes = b_text.split("NOTES", 1)[-1][:3000] if "NOTES" in b_text else b_text[-3000:]
+            review_user += f"\n\nBuilder's notes:\n{notes or '(none)'}"
+            print(f"--- Round {rnd}: ChatGPT is reviewing... ---", flush=True)
+            if mode == "subscription":
+                r_raw, r_usage = call_with_limit_waits(lambda: review_fn(REVIEWER_PROMPT, review_user), wait_deadline)
+            else:
+                r_raw, r_usage = review_fn(REVIEWER_PROMPT, review_user)
+            review = parse_review(r_raw)
+            r_cost = cost_of(r_usage, r_price)
+            spent += r_cost
+            (run_dir / f"{tag}-2-chatgpt.md").write_text(
+                f"**Verdict:** {review['status']}\n\n**Summary:** {review['summary']}\n\n"
+                f"**Instructions for Claude:**\n\n{review['instructions']}\n", encoding="utf-8")
+            print(f"ChatGPT says: {review['status']}. {review['summary']}")
+            cost_cells = f"${b_cost + r_cost:.3f} | ${spent:.2f}" if paid else "included in plan | included in plan"
+            summary.append(f"| {rnd} | {review['status']} | {changed} | {cost_cells} |\n")
+            save_summary()
+
+            if review["status"] == "DONE":
+                outcome = f"DONE: ChatGPT approved the project after {rnd} round(s)." + (f" Total spent ${spent:.2f}." if paid else "")
+                break
+            feedback = review["instructions"]
+            (run_dir / "last-instructions.md").write_text(feedback, encoding="utf-8")
+            print()
+    except Exception as e:
+        outcome = f"Stopped by an error: {e}"
         save_summary()
-
-        if review["status"] == "DONE":
-            outcome = f"DONE: ChatGPT approved the project after {rnd} round(s). Total spent ${spent:.2f}."
-            break
-        feedback = review["instructions"]
-        print()
+        raise
 
     save_summary()
     print(f"\n{outcome}\nProject: {out}\nRound-by-round log: {run_dir / 'summary.md'}")
@@ -336,26 +407,31 @@ def main() -> int:
     p.add_argument("--target", required=True,
                    help="What the finished project should be: a path to a text/markdown file, or the description itself.")
     p.add_argument("--out", required=True, help="Folder where the project is built (created if missing).")
+    p.add_argument("--mode", choices=["subscription", "api", "mock"], default="subscription",
+                   help="subscription (default): use the Claude Code and Codex programs with your plans, no extra cost. "
+                        "api: pay-as-you-go API keys. mock: fake AIs for a free test.")
+    p.add_argument("--mock", action="store_true", help="Same as --mode mock.")
     p.add_argument("--max-rounds", type=int, default=8, help="Stop after this many rounds (default: 8).")
-    p.add_argument("--max-dollars", type=float, default=5.0, help="Stop once this much has been spent, in US$ (default: 5).")
-    p.add_argument("--mock", action="store_true", help="Use fake AIs: free, no keys, for testing the loop.")
+    p.add_argument("--max-dollars", type=float, default=5.0,
+                   help="API mode only: stop once this much has been spent, in US$ (default: 5).")
+    p.add_argument("--max-wait-hours", type=float, default=6.0,
+                   help="Subscription mode: how long to keep waiting for usage limits to reset (default: 6).")
     p.add_argument("--logs", default="runs", help="Folder for round-by-round logs (default: runs).")
     a = p.parse_args()
+    mode = "mock" if a.mock else a.mode
 
     tpath = pathlib.Path(a.target)
     target = tpath.read_text(encoding="utf-8") if tpath.is_file() else a.target
     if not target.strip():
         print("Error: the target description is empty.", file=sys.stderr)
         return 1
-    if not a.mock:
-        missing = [k for k in ("OPENAI_API_KEY",) if not os.environ.get(k)]
-        if missing:
-            print("Error: missing " + ", ".join(missing) + ". Put it in a .env file (see .env.example).", file=sys.stderr)
-            return 1
+    if mode == "api" and not os.environ.get("OPENAI_API_KEY"):
+        print("Error: missing OPENAI_API_KEY. Put it in a .env file (see .env.example).", file=sys.stderr)
+        return 1
     try:
-        return run(target, pathlib.Path(a.out), a.max_rounds, a.max_dollars, a.mock, pathlib.Path(a.logs))
+        return run(target, pathlib.Path(a.out), a.max_rounds, a.max_dollars, mode, pathlib.Path(a.logs), a.max_wait_hours)
     except KeyboardInterrupt:
-        print("\nStopped by you. Files and logs so far are kept.")
+        print("\nStopped by you. Files and logs so far are kept; run the same command to continue.")
         return 130
     except Exception as e:  # keep the CLI friendly
         print(f"Error: {e}", file=sys.stderr)

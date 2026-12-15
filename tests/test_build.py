@@ -46,12 +46,12 @@ def test_review_parsing():
 
 def test_spending_cap_stops_loop(tmp_path):
     # Mock rounds cost $0.003 each; a $0.004 cap must stop before round 2 finishes.
-    code = build.run("target", tmp_path / "p", 8, 0.004, True, tmp_path / "logs")
+    code = build.run("target", tmp_path / "p", 8, 0.004, "mock", tmp_path / "logs")
     assert code == 2
     summary = next((tmp_path / "logs").glob("*/summary.md")).read_text()
     assert "spending cap" in summary
 
 
 def test_mock_loop_finishes(tmp_path):
-    assert build.run("target", tmp_path / "p", 8, 5, True, tmp_path / "logs") == 0
+    assert build.run("target", tmp_path / "p", 8, 5, "mock", tmp_path / "logs") == 0
     assert (tmp_path / "p" / "index.html").exists()
